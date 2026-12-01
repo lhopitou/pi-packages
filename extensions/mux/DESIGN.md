@@ -279,7 +279,41 @@ registered at all (the tools hide themselves there too).
 **`wait_for` match targets:** for `state`, the pattern is matched against a
 compact rendered summary line of the reply — `idle`, or
 `working: bash — cargo test (41s)` — which is what makes `wait_for: "^idle$"`
-meaningful; for `screen`, the terminal output.
+meaningful; for `screen`, the terminal output. Nothing else in the result is
+matched: the streaming tail and the last user/assistant messages are printed
+but never tested, which the tool description states outright (agents otherwise
+read `wait_for` as covering the whole snapshot they see).
+
+### An inbound message releases a blocking read
+
+`steer` is not preemptive: pi delivers a steering message after the current
+assistant turn finishes executing its tool calls. A `read` with `wait_for`
+sits exactly there, so without an explicit release a busy waiting peer is
+deaf for up to `timeout_s` — and the sender was already told "delivered".
+That starves the reply the wait is usually waiting for, and pairs with
+retry-on-timeout into an unbounded stall.
+
+So the wait yields to a message:
+
+- `index.ts` keeps a `waitInterrupts` set; `MuxServer.onMessage` injects the
+  message and then fires every armed interrupt with the sender's pane id.
+- `doRead` arms one for the duration of its poll loop (`armWaitInterrupt`,
+  disarmed in `finally`) and races the poll sleep against the interrupt, so
+  release is immediate rather than at the next 1s tick.
+- The result is **not an error** — `details.interrupted: true`, naming the
+  sender and the last observation, plus a note when that observation already
+  matched. Not retrying is the point; `isError` invites a retry. The message
+  text follows as the next user message, so the result carries the notice and
+  never duplicates the body.
+- The `ok` reply gains `woken`, which turns the sender's receipt into
+  "the peer was blocked in a mux_pane read wait — this message released it".
+
+This only releases our own tool call: a peer blocked in `bash` stays blocked.
+It also dissolves the two-agent deadlock whenever either side speaks — a pane
+blocked in a wait is `working`, never `idle`, so "wait for the other to go
+idle" can never resolve; the release lets the waiting agent answer instead.
+Silent cycles (A waits B, B waits C) still need the wait state to be visible,
+which `state` currently does not report.
 
 ### Declaration (hidden outside zellij)
 

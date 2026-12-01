@@ -188,6 +188,12 @@ export interface OkReply {
   type: "ok";
   /** How the recipient delivered a message: turn while idle, steer if busy. */
   delivery?: "turn" | "steer";
+  /**
+   * The recipient was blocked in a `mux_pane read` wait and this message
+   * released it. Steering enters after the in-flight tool call, so without
+   * this release the message would sit queued for the whole wait.
+   */
+  woken?: boolean;
 }
 
 export interface ErrorReply {
@@ -311,10 +317,14 @@ export interface MuxServerOptions {
   state: PeerState;
   /**
    * Inject a delivered message into the agent loop. Receives the already
-   * formatted text; returns how it was delivered ("turn" when idle,
-   * "steer" when busy) for the delivery receipt.
+   * formatted text and the origin pane; returns how it was delivered ("turn"
+   * when idle, "steer" when busy) for the delivery receipt, and whether it
+   * released a blocking `mux_pane read` wait (`woken`).
    */
-  onMessage: (text: string) => "turn" | "steer";
+  onMessage: (
+    text: string,
+    fromPane: string,
+  ) => { delivery: "turn" | "steer"; woken?: boolean };
 }
 
 /**
@@ -446,7 +456,10 @@ export class MuxServer {
       ? request.text
       : `[mux] from pane ${request.fromPane} (${request.fromSessionName}): ${request.text}`;
     try {
-      return { type: "ok", delivery: this.opts.onMessage(text) };
+      const delivered = this.opts.onMessage(text, request.fromPane);
+      return delivered.woken
+        ? { type: "ok", delivery: delivered.delivery, woken: true }
+        : { type: "ok", delivery: delivered.delivery };
     } catch (err) {
       return {
         type: "error",

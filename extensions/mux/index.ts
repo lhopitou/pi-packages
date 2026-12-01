@@ -115,6 +115,19 @@ export default function muxExtension(pi: ExtensionAPI): void {
   let server: mux.MuxServer | null = null;
   let currentCtx: ExtensionContext | null = null;
 
+  // Blocking `mux_pane read` waits in flight in this pane. A delivered
+  // message fires them all: steering enters after the in-flight tool call
+  // returns, so a blocked read that ignores an inbound message would hold it
+  // (and every answer to it) until the wait ends.
+  const waitInterrupts = new Set<(fromPane: string) => void>();
+
+  function armWaitInterrupt(fn: (fromPane: string) => void): () => void {
+    waitInterrupts.add(fn);
+    return () => {
+      waitInterrupts.delete(fn);
+    };
+  }
+
   function stopListener(): void {
     if (server) {
       server.stop(); // Graceful removal: closes + unlinks descriptor and socket.
@@ -133,16 +146,18 @@ export default function muxExtension(pi: ExtensionAPI): void {
       paths,
       sessionName: ZELLIJ_SESSION_NAME!,
       state,
-      onMessage: (text) => {
+      onMessage: (text, fromPane) => {
         // Idle → triggers a turn; busy → steer the current run (the message
         // enters after the current assistant turn). The delivery mode rides
         // back on the ok reply for the sender's receipt.
-        if (currentCtx?.isIdle() ?? true) {
-          pi.sendUserMessage(text);
-          return "turn";
-        }
-        pi.sendUserMessage(text, { deliverAs: "steer" });
-        return "steer";
+        const idle = currentCtx?.isIdle() ?? true;
+        if (idle) pi.sendUserMessage(text);
+        else pi.sendUserMessage(text, { deliverAs: "steer" });
+        // Release any blocking read so a busy agent reads this now rather
+        // than after the wait. Injected first: `woken` promises delivery.
+        const woken = waitInterrupts.size > 0;
+        for (const interrupt of waitInterrupts) interrupt(fromPane);
+        return { delivery: idle ? "turn" : "steer", woken };
       },
     });
     try {
@@ -266,6 +281,7 @@ export default function muxExtension(pi: ExtensionAPI): void {
     ownPaneId: IN_ZELLIJ ? zellij.normalizePaneId(ZELLIJ_PANE_ID!) : null,
     sessionName: ZELLIJ_SESSION_NAME,
     envForward,
+    armWaitInterrupt,
   };
   registerMux(pi, deps);
 }

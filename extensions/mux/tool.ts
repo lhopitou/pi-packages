@@ -79,6 +79,13 @@ export interface MuxToolDeps {
    * environment otherwise.
    */
   envForward: Record<string, string>;
+  /**
+   * Arm a wait interrupt: `fn` fires with the sender's pane id when a peer
+   * message lands while a `read` is blocking. Returns the disarm. A blocked
+   * agent cannot act on an inbound message — steering enters only after the
+   * in-flight tool call returns — so the read must yield to the message.
+   */
+  armWaitInterrupt: (fn: (fromPane: string) => void) => () => void;
 }
 
 /** One loose details shape across every result of the tool. */
@@ -98,6 +105,11 @@ export interface MuxDetails {
   matched?: boolean;
   timedOut?: boolean;
   aborted?: boolean;
+  /** A peer message released the waiting read. */
+  interrupted?: boolean;
+  interruptedBy?: string;
+  /** send: the message released the target's blocking read. */
+  woken?: boolean;
 }
 
 export type MuxResult = AgentToolResult<MuxDetails>;
@@ -165,7 +177,7 @@ const paneParameters = Type.Object({
   wait_for: Type.Optional(
     Type.String({
       description:
-        'read: JavaScript regex. Blocks until it matches — for view=state, against the summary line ("idle" / "working: bash — cargo test (41s)"); for screen, the terminal output.',
+        'read: JavaScript regex. Blocks until it matches. view=state matches the one-line summary only ("idle" / "working: bash — cargo test (41s)") — NOT the streaming tail, last user message or last assistant text the result also prints. view=screen matches the terminal output. Any inbound peer message releases the wait early.',
     }),
   ),
   timeout_s: Type.Optional(
@@ -447,7 +459,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
     text: string,
     opts?: { human?: boolean },
   ): Promise<
-    | { ok: true; delivery: "turn" | "steer" }
+    | { ok: true; delivery: "turn" | "steer"; woken?: boolean }
     | { ok: false; retry: boolean; error: string }
   > {
     let reply: mux.MuxReply;
@@ -486,6 +498,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
       ok: true,
       delivery:
         reply.type === "ok" && reply.delivery === "steer" ? "steer" : "turn",
+      woken: reply.type === "ok" && reply.woken === true,
     };
   }
 
@@ -500,13 +513,19 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
         ? retryWindow(paneId, descriptor.pid, outcome.error)
         : result(outcome.error, { action: "send", pane: paneId }, true);
     }
-    const how =
-      outcome.delivery === "steer"
+    const how = outcome.woken
+      ? "the peer was blocked in a mux_pane read wait — this message released it, so it reads it now"
+      : outcome.delivery === "steer"
         ? "the peer was busy — steered its current run (enters after the current assistant turn)"
         : "the peer was idle — started a turn";
     return result(
       `Delivered to pane ${paneId} (zellij session "${descriptor.sessionName}", pid ${descriptor.pid}): ${how}.`,
-      { action: "send", pane: paneId, delivery: outcome.delivery },
+      {
+        action: "send",
+        pane: paneId,
+        delivery: outcome.delivery,
+        woken: outcome.woken,
+      },
     );
   }
 
@@ -752,47 +771,79 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
       });
     }
 
-    // Blocking read: poll until the pattern matches the subject.
+    // Blocking read: poll until the pattern matches the subject — or until a
+    // peer message lands, which must win: a message steered into a busy agent
+    // enters only after the in-flight tool call returns, so a blocked read
+    // would hold the message (and any answer to it) for the whole wait.
     let last = current;
-    while (true) {
-      if (signal?.aborted) {
-        return result(
-          `Wait aborted by the user after ${Math.round((Date.now() - startedAt) / 1000)}s. Last observation of pane ${paneId}:\n${tailLines(last.subject)}`,
-          { action: "read", pane: paneId, aborted: true },
+    let interruptedBy: string | null = null;
+    let wake: (fromPane: string) => void = () => {};
+    const woken = new Promise<void>((resolve) => {
+      wake = (fromPane) => {
+        interruptedBy ??= fromPane;
+        resolve();
+      };
+    });
+    const disarm = deps.armWaitInterrupt(wake);
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          return result(
+            `Wait aborted by the user after ${Math.round((Date.now() - startedAt) / 1000)}s. Last observation of pane ${paneId}:\n${tailLines(last.subject)}`,
+            { action: "read", pane: paneId, aborted: true },
+          );
+        }
+        if (interruptedBy !== null) {
+          const satisfied = re.test(last.subject)
+            ? " (which already matched the pattern)"
+            : "";
+          return result(
+            `Interrupted: pane ${interruptedBy} sent a message while waiting for /${waitFor}/ on pane ${paneId}. Last observation: ${last.subject}${satisfied}. The message follows this result — read it and answer it; do not retry this wait.`,
+            {
+              action: "read",
+              pane: paneId,
+              interrupted: true,
+              interruptedBy,
+            },
+          );
+        }
+        if (re.test(last.subject)) {
+          return result(last.final, {
+            action: "read",
+            pane: paneId,
+            matched: true,
+            summary: last.subject.split("\n").slice(-1)[0],
+          });
+        }
+        if (Date.now() >= deadline) {
+          return result(
+            `Timed out after ${params.timeout_s ?? DEFAULT_WAIT_TIMEOUT_S}s waiting for /${waitFor}/ on pane ${paneId} (view=${view}). Last observation:\n${tailLines(last.subject)}`,
+            { action: "read", pane: paneId, timedOut: true },
+            true,
+          );
+        }
+        onUpdate?.(
+          result(
+            `waiting for /${waitFor}/ on pane ${paneId} (view=${view}) — ${Math.round((Date.now() - startedAt) / 1000)}s elapsed`,
+            { action: "read", pane: paneId },
+          ),
         );
+        try {
+          await Promise.race([mux.sleep(WAIT_POLL_INTERVAL_MS, signal), woken]);
+        } catch {
+          // Aborted — the loop top reports it.
+        }
+        // Released by a message: the loop top reports it without probing again.
+        if (interruptedBy !== null) continue;
+        const next = await probe();
+        if (isProbe(next)) {
+          last = next;
+        } else {
+          return next;
+        }
       }
-      if (re.test(last.subject)) {
-        return result(last.final, {
-          action: "read",
-          pane: paneId,
-          matched: true,
-          summary: last.subject.split("\n").slice(-1)[0],
-        });
-      }
-      if (Date.now() >= deadline) {
-        return result(
-          `Timed out after ${params.timeout_s ?? DEFAULT_WAIT_TIMEOUT_S}s waiting for /${waitFor}/ on pane ${paneId} (view=${view}). Last observation:\n${tailLines(last.subject)}`,
-          { action: "read", pane: paneId, timedOut: true },
-          true,
-        );
-      }
-      onUpdate?.(
-        result(
-          `waiting for /${waitFor}/ on pane ${paneId} (view=${view}) — ${Math.round((Date.now() - startedAt) / 1000)}s elapsed`,
-          { action: "read", pane: paneId },
-        ),
-      );
-      try {
-        await mux.sleep(WAIT_POLL_INTERVAL_MS, signal);
-      } catch {
-        // Aborted — the loop top reports it.
-      }
-      const next = await probe();
-      if (isProbe(next)) {
-        last = next;
-      } else {
-        return next;
-      }
+    } finally {
+      disarm();
     }
   }
 
@@ -1002,7 +1053,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
     promptSnippet:
       "send a message to one mux pane, or broadcast to every live mux agent at once",
     promptGuidelines: [
-      "Deliver agent-to-agent messages with mux_send: action send targets one pane, action broadcast fans one message out to every live mux agent at once (your own pane excluded).",
+      "Deliver agent-to-agent messages with mux_send: action send targets one pane, action broadcast fans one message out to every live mux agent at once (your own pane excluded). A busy peer receives it after its current tool call finishes; if the receipt says it released a blocked read, the peer sees it immediately.",
       "Reports and coordination expectations come from the tasking prompt, not from mux: deliver them with mux_send when your task says to report back.",
       "Keep mux_send payloads brief — there is no size limit and no truncation in the protocol, so a message is injected verbatim into the peer's context; bulk data travels by file path, never inside a message.",
     ],
@@ -1047,13 +1098,15 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
     label: "Mux pane",
     description:
       "Inspect or stop mux agent panes. " +
-      "read: inspect a peer on demand — view=state (default; live tool call, streaming tail, last messages) or view=screen (raw zellij dump; also works on non-agent panes); with wait_for, block until a regex matches. " +
+      "read: inspect a peer on demand — view=state (default; live tool call, streaming tail, last messages) or view=screen (raw zellij dump; also works on non-agent panes); with wait_for, block until a regex matches the observation subject (view=state: the summary line alone, not the last-message text the snapshot also prints). " +
+      "A blocking read ends early when a peer messages you, so you are never deaf while waiting. " +
       "stop: abort the pane (Ctrl-c if mid-run) and close it. " +
       'Panes are addressed by bare pane number ("17" ≡ "terminal_17"); titles never address anything.',
     promptSnippet:
       "inspect a mux pane (live state or screen, with wait_for) or stop it",
     promptGuidelines: [
-      'Inspect mux peers on demand with mux_pane action=read: view=state is the live snapshot; view=screen the raw terminal; wait_for blocks until a pattern matches (e.g. "^idle$"). Pull (inspect) when a report is overdue or a claim needs checking; push (report-in prompts) for completion.',
+      'Inspect mux peers on demand with mux_pane action=read: view=state is the live snapshot; view=screen the raw terminal; wait_for blocks until a pattern matches (e.g. "^idle$"). wait_for tests the observation subject only — for view=state the summary line, never the streaming tail or last messages shown in the result. Pull (inspect) when a report is overdue or a claim needs checking; push (report-in prompts) for completion.',
+      'A blocking read keeps your turn busy: an inbound peer message releases it early and the result says "Interrupted" (read and answer that message instead of waiting again); without one, nothing reaches you until the wait returns. Prefer short waits, and never retry a wait that timed out — a pane blocked in a wait is working, never idle, so waiting on a pane that is waiting on you can never resolve. Answer it with mux_send instead.',
       "mux_pane action=stop aborts a pane (Ctrl-c if mid-run) and closes it — how you tear down finished subagents.",
       "For raw zellij control (layouts, floating panes, arbitrary commands, --block-until-*), use bash plus the zellij skill instead of mux.",
     ],
