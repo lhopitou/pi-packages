@@ -1,25 +1,32 @@
 /**
  * socket — the mux wire protocol, peer descriptor, and unix-socket server.
  *
- * Every pi agent running mux inside zellij is a peer:
+ * Multiplexer-agnostic: this layer knows panes and sessions as opaque ids, and
+ * learns everything about the multiplexer itself through `multiplexer.ts`.
+ * Every pi agent running mux inside a multiplexer is a peer:
  *
- * 1. Listens on a unix socket at `$TMPDIR/pi-mux/<zellij-session>/<pane>.sock`.
- * 2. Publishes a descriptor at `$TMPDIR/pi-mux/<zellij-session>/<pane>.json`
- *    (mode 0600): `{ socketPath, token, pid, sessionName, startedAt }`.
+ * 1. Listens on a unix socket at
+ *    `$TMPDIR/pi-mux/<backend>/<session>/<pane>.sock`.
+ * 2. Publishes a descriptor at `$TMPDIR/pi-mux/<backend>/<session>/<pane>.json`
+ *    (mode 0600): `{ socketPath, token, pid, backend, sessionName, sessionId,
+ *    name, startedAt }`.
  * 3. Serves two request types (connect–send–close, one NDJSON line per
  *    request, one reply line): `message` (inject as user message —
- *    agent-to-agent with a `[mux] from pane …` provenance prefix,
+ *    agent-to-agent with a `[mux] from <name>` provenance prefix,
  *    `human` messages verbatim, as if typed) and `state` (live
  *    activity snapshot).
  *
- * Discovery is a pure function of the pane id: senders re-read the target
- * descriptor for every request (fresh token), so a /reload costs at worst a
- * brief window of delivery failures, not a protocol event.
+ * The pane id keys everything on disk (filename, socket name) because it is
+ * the one id the backend itself guarantees per live pane, and it is what the
+ * pane list correlation prunes by. The model-facing name rides *inside* the
+ * descriptor (`name.ts`): senders resolve a name by scanning descriptors and
+ * then re-read the target for every request (fresh token), so a /reload costs
+ * at worst a brief window of delivery failures, not a protocol event.
  *
  * Descriptor lifecycle: best-effort removal at the source (session_shutdown)
  * plus authoritative verification at every use — hot path (`send`, `read`)
  * checks `kill(pid, 0)`, cold path (`list`) additionally correlates against
- * `zellij action list-panes`. Prunes re-read the descriptor immediately
+ * the backend's pane list. Prunes re-read the descriptor immediately
  * before unlinking and abort if the on-disk pid changed (a /reload raced
  * us and rewrote the file — unlinking would drop a live peer).
  */
@@ -45,14 +52,22 @@ export interface MuxPaths {
   descriptorPath: string;
 }
 
-/** Per-zellij-session descriptor directory: `$TMPDIR/pi-mux/<session>`. */
-export function muxDir(sessionName: string): string {
-  return join(tmpdir(), "pi-mux", sessionName);
+/**
+ * Per-(backend, session) descriptor directory: `$TMPDIR/pi-mux/<backend>/<session>`.
+ * Namespaced by backend so two multiplexers' sessions of the same name never
+ * share a directory — and never cross-address each other's bare pane ids.
+ */
+export function muxDir(backend: string, sessionName: string): string {
+  return join(tmpdir(), "pi-mux", backend, sessionName);
 }
 
-/** Deterministic per-(session, pane) paths; discovery needs no registry. */
-export function muxPaths(sessionName: string, paneId: string): MuxPaths {
-  const dir = muxDir(sessionName);
+/** Deterministic per-(backend, session, pane) paths; discovery needs no registry. */
+export function muxPaths(
+  backend: string,
+  sessionName: string,
+  paneId: string,
+): MuxPaths {
+  const dir = muxDir(backend, sessionName);
   return {
     dir,
     socketPath: join(dir, `${paneId}.sock`),
@@ -66,7 +81,19 @@ export interface MuxDescriptor {
   socketPath: string;
   token: string;
   pid: number;
+  /** Multiplexer dialect that owns the pane ("zellij"); diagnostics only. */
+  backend: string;
   sessionName: string;
+  /**
+   * pi session id: conversation identity, stable across /reload and a resume
+   * into another pane. Empty when the session is sessionless (--no-session).
+   */
+  sessionId: string;
+  /**
+   * Model-facing address this agent claimed ("reviewer"). Empty only for a
+   * descriptor written by a version that predates names.
+   */
+  name: string;
   startedAt: number;
 }
 
@@ -89,7 +116,10 @@ export function readDescriptor(path: string): MuxDescriptor | null {
       socketPath: raw.socketPath,
       token: raw.token,
       pid,
+      backend: typeof raw.backend === "string" ? raw.backend : "",
       sessionName: typeof raw.sessionName === "string" ? raw.sessionName : "",
+      sessionId: typeof raw.sessionId === "string" ? raw.sessionId : "",
+      name: typeof raw.name === "string" ? raw.name : "",
       startedAt: typeof raw.startedAt === "number" ? raw.startedAt : 0,
     };
   } catch {
@@ -165,8 +195,10 @@ export function pidAlive(pid: number): boolean {
 export interface MessageRequest {
   type: "message";
   token: string;
-  /** Origin pane id (bare number), as reported to the recipient. */
+  /** Origin pane id (bare number); diagnostics, not an address. */
   fromPane: string;
+  /** Origin agent name, as reported to the recipient. */
+  fromName?: string;
   fromSessionName: string;
   text: string;
   /**
@@ -215,6 +247,9 @@ export interface StateReply {
   lastUserMessage: string | null;
   lastAssistantText: string | null;
   sessionFile: string | null;
+  /** The peer's claimed agent name. */
+  name: string;
+  /** The multiplexer session label. */
   sessionName: string;
 }
 
@@ -237,6 +272,8 @@ export class PeerState {
   private lastUserMessage: string | null = null;
   private lastAssistantText: string | null = null;
   sessionFile: string | null = null;
+  /** The agent's claimed name; set by the server that owns this state. */
+  name = "";
   sessionName = "";
 
   onAgentStart(): void {
@@ -291,6 +328,7 @@ export class PeerState {
       lastUserMessage: this.lastUserMessage,
       lastAssistantText: this.lastAssistantText,
       sessionFile: this.sessionFile,
+      name: this.name,
       sessionName: this.sessionName,
     };
   }
@@ -313,7 +351,13 @@ export function renderStateSummary(reply: StateReply): string {
 
 export interface MuxServerOptions {
   paths: MuxPaths;
+  /** Multiplexer dialect, recorded in the descriptor. */
+  backend: string;
   sessionName: string;
+  /** pi session id, recorded in the descriptor (empty when sessionless). */
+  sessionId: string;
+  /** Claimed agent name — the address peers use. */
+  name: string;
   state: PeerState;
   /**
    * Inject a delivered message into the agent loop. Receives the already
@@ -321,9 +365,16 @@ export interface MuxServerOptions {
    * when idle, "steer" when busy) for the delivery receipt, and whether it
    * released a blocking `mux_pane read` wait (`woken`).
    */
+  /**
+   * Inject a delivered message into the agent loop. Receives the already
+   * formatted text and the origin as the recipient should see it (the sender's
+   * name, or `pane <id>` from a peer that predates names); returns how it was
+   * delivered ("turn" when idle, "steer" when busy) for the delivery receipt,
+   * and whether it released a blocking `mux_pane read` wait (`woken`).
+   */
   onMessage: (
     text: string,
-    fromPane: string,
+    from: string,
   ) => { delivery: "turn" | "steer"; woken?: boolean };
 }
 
@@ -333,11 +384,47 @@ export interface MuxServerOptions {
  */
 export class MuxServer {
   private token = "";
+  private name: string;
   private stopServer: () => void = () => {};
   private readonly opts: MuxServerOptions;
 
   constructor(opts: MuxServerOptions) {
     this.opts = opts;
+    this.name = opts.name;
+    opts.state.name = opts.name;
+  }
+
+  /**
+   * Re-publish under a new name (a `/name` while running). Peers resolve
+   * names at send time, so no one needs notifying — and a peer holding the
+   * old name fails loudly instead of reaching this agent by accident.
+   */
+  rename(name: string): void {
+    if (name === this.name) return;
+    this.name = name;
+    this.opts.state.name = name;
+    this.writeDescriptor();
+  }
+
+  private writeDescriptor(): void {
+    const { paths } = this.opts;
+    const descriptor: MuxDescriptor = {
+      socketPath: paths.socketPath,
+      token: this.token,
+      pid: process.pid,
+      backend: this.opts.backend,
+      sessionName: this.opts.sessionName,
+      sessionId: this.opts.sessionId,
+      name: this.name,
+      startedAt: Date.now(),
+    };
+    writeFileSync(
+      paths.descriptorPath,
+      JSON.stringify(descriptor, null, 2) + "\n",
+      {
+        mode: 0o600,
+      },
+    );
   }
 
   async start(): Promise<void> {
@@ -351,20 +438,7 @@ export class MuxServer {
     } catch {
       // Absent — fine.
     }
-    const descriptor: MuxDescriptor = {
-      socketPath: paths.socketPath,
-      token: this.token,
-      pid: process.pid,
-      sessionName: this.opts.sessionName,
-      startedAt: Date.now(),
-    };
-    writeFileSync(
-      paths.descriptorPath,
-      JSON.stringify(descriptor, null, 2) + "\n",
-      {
-        mode: 0o600,
-      },
-    );
+    this.writeDescriptor();
     await new Promise<void>((resolve, reject) => {
       const server = createServer((socket) => this.onConnection(socket));
       server.once("error", reject);
@@ -451,12 +525,15 @@ export class MuxServer {
       return this.opts.state.snapshot();
     }
     // Human messages (the /broadcast command) arrive verbatim, like a
-    // regular user message; agent-to-agent messages carry provenance.
+    // regular user message; agent-to-agent messages carry provenance. The
+    // origin is the sender's name when it has one — a peer running an older
+    // version of this extension sends none, and falls back to the pane id.
+    const from = request.fromName?.trim() || `pane ${request.fromPane}`;
     const text = request.human
       ? request.text
-      : `[mux] from pane ${request.fromPane} (${request.fromSessionName}): ${request.text}`;
+      : `[mux] from ${from} (${request.fromSessionName}): ${request.text}`;
     try {
-      const delivered = this.opts.onMessage(text, request.fromPane);
+      const delivered = this.opts.onMessage(text, from);
       return delivered.woken
         ? { type: "ok", delivery: delivered.delivery, woken: true }
         : { type: "ok", delivery: delivered.delivery };

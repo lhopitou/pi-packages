@@ -1,10 +1,13 @@
 /**
- * zellij — raw CLI wrappers used by the mux tool.
+ * zellij — the zellij adapter: raw CLI wrappers plus `zellijMultiplexer`, the
+ * `Multiplexer` the rest of mux talks to. Nothing above this file knows zellij
+ * exists; porting another multiplexer means writing its counterpart, not
+ * editing the tools. All commands run against the session this process lives
+ * in (zellij injects `ZELLIJ_SESSION_NAME`, and actions without `--session`
+ * target it).
  *
- * Multiplexer-agnostic by construction: mux's socket layer never touches
- * zellij; only this module would be ported for another multiplexer. All
- * commands run against the session this process lives in (zellij injects
- * `ZELLIJ_SESSION_NAME`, and actions without `--session` target it).
+ * The adapter's methods pass straight through the same-named wrappers below;
+ * they share names on purpose (module functions, not properties — no recursion).
  *
  * Verified behaviors relied on (zellij 0.46):
  * - `new-pane` / `new-tab` print the created pane/tab id to stdout.
@@ -17,6 +20,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { Multiplexer } from "./multiplexer.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -87,7 +91,7 @@ export interface SpawnArgs {
   cwd: string;
   focus: boolean;
   /** Full argv exec'd directly — no shell, so env forwarding goes through `env`. */
-  argv: string[];
+  argv: readonly string[];
 }
 
 /**
@@ -124,9 +128,67 @@ export async function newTab(args: SpawnArgs): Promise<number> {
 }
 
 /** Resolve the non-plugin pane living in a tab, by tab id. */
-export function paneInTab(
-  panes: ZellijPane[],
-  tabId: number,
-): ZellijPane | undefined {
+function paneInTab(panes: ZellijPane[], tabId: number): ZellijPane | undefined {
   return panes.find((p) => !p.is_plugin && p.tab_id === tabId);
 }
+
+// ── the adapter ────────────────────────────────────────────────────────
+
+/**
+ * zellij as mux sees it. Kept at the bottom so the wrappers above read as the
+ * CLI surface and this as the contract.
+ */
+export const zellijMultiplexer: Multiplexer = {
+  name: "zellij",
+  envHint: "$ZELLIJ_PANE_ID / $ZELLIJ_SESSION_NAME are unset",
+  paneHint:
+    "for a pane that is not an agent, run `zellij action dump-screen -p <pane-id>` from bash " +
+    "(`-f` adds scrollback, `zellij action list-panes` lists pane ids)",
+
+  detect(env) {
+    const paneId = env.ZELLIJ_PANE_ID;
+    const sessionName = env.ZELLIJ_SESSION_NAME;
+    if (!paneId || !sessionName) return null;
+    // `$ZELLIJ_PANE_ID` is already bare; normalize anyway so descriptor
+    // filenames and `pane` arguments agree by construction.
+    return { sessionName, paneId: normalizePaneId(paneId) };
+  },
+
+  normalizePaneId,
+
+  async listPanes() {
+    return (await listPanes())
+      .filter((p) => !p.is_plugin)
+      .map((p) => ({ id: String(p.id), title: p.title }));
+  },
+
+  dumpScreen,
+
+  interrupt: (paneId) => sendKeys(paneId, "ctrl c"),
+
+  closePane,
+
+  async spawnPane({ placement, ...cmd }) {
+    return {
+      ok: true,
+      paneId: await newPane({ ...cmd, direction: placement }),
+    };
+  },
+
+  async spawnTab(cmd) {
+    const tabId = await newTab(cmd);
+    // `new-tab` prints a tab id, so the pane is a second look-up — and it
+    // failing is how a tab destroyed at birth (zero attached clients) shows
+    // up. A refusal, not an error: the caller can act on it.
+    const pane = paneInTab(await listPanes(), tabId);
+    if (!pane) {
+      return {
+        ok: false,
+        reason:
+          "the new tab was destroyed immediately — zellij destroys new tabs in sessions with zero attached clients",
+        hint: 'attach to this zellij session once and retry, or use placement="right"/"down" (a pane) instead',
+      };
+    }
+    return { ok: true, paneId: String(pane.id) };
+  },
+};
