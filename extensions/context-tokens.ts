@@ -9,10 +9,17 @@
  * `project_context` sections are reported as their own categories.
  *
  * Estimates use pi's exported estimateTokens() (chars/4 heuristic, images
- * ≈1200 tokens) computed over the session projection — the same basis pi's
- * footer and compaction accounting use. No visualization, no config.
+ * ≈1200 tokens) over the session projection, mirroring what the next provider
+ * request carries: the system prompt is replayed from the persisted system
+ * messages (base prompt and section/tool deltas) instead of summing every
+ * delta, assistant turns with stopReason error/aborted are skipped, and tool
+ * calls without a recorded result get the synthetic "No result provided"
+ * result pi-ai adds. Request-only changes (hidden tool declarations, forced
+ * prompts, `context` hooks) are not in the projection and are not counted.
+ * No visualization, no config.
  */
 
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
   estimateTokens,
   type ExtensionAPI,
@@ -42,7 +49,29 @@ interface CategoryEntry {
   tokens: number;
 }
 
+/** Assistant stop reasons pi-ai's transformMessages drops before a request. */
+const EXCLUDED_STOP_REASONS = new Set(["error", "aborted"]);
+
+/** Roles convertToLlm turns into user messages, closing pending tool calls. */
+const USER_BOUNDARY_ROLES = new Set([
+  "user",
+  "custom",
+  "bashExecution",
+  "branchSummary",
+  "compactionSummary",
+]);
+
 const ESTIMATED_IMAGE_CHARS = 4800;
+
+/** Token cost of the synthetic result pi-ai inserts for a call with no result. */
+const SYNTHETIC_TOOL_RESULT_TOKENS = estimateTokens({
+  role: "toolResult",
+  toolCallId: "",
+  toolName: "",
+  content: [{ type: "text", text: "No result provided" }],
+  isError: true,
+  timestamp: 0,
+} as never);
 
 /** Mirror of pi's estimateTextAndImageContentChars. */
 function textAndImageChars(content: unknown): number {
@@ -118,8 +147,9 @@ function splitByShare(
 }
 
 /** Character counts per assistant content block kind, mirroring estimateTokens. */
-function assistantBlockChars(content: unknown[]): Record<string, number> {
+function assistantBlockChars(content: unknown): Record<string, number> {
   const chars: Record<string, number> = { text: 0, thinking: 0, toolCalls: 0 };
+  if (!Array.isArray(content)) return chars;
   for (const block of content) {
     const b = block as {
       type: string;
@@ -138,6 +168,17 @@ function assistantBlockChars(content: unknown[]): Record<string, number> {
   return chars;
 }
 
+/** Tool call ids of an assistant message, in block order. */
+function toolCallIds(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  const ids: string[] = [];
+  for (const block of content) {
+    const b = block as { type?: string; id?: unknown };
+    if (b.type === "toolCall" && typeof b.id === "string") ids.push(b.id);
+  }
+  return ids;
+}
+
 function computeCategories(messages: { role: string }[]): CategoryEntry[] {
   const byKey = new Map<string, CategoryEntry>();
   const ensure = (key: string): CategoryEntry => {
@@ -148,52 +189,94 @@ function computeCategories(messages: { role: string }[]): CategoryEntry[] {
     }
     return entry;
   };
-  for (const message of messages) {
-    const tokens = estimateTokens(message as never);
-    if (message.role === "system") {
-      const chars = systemCharSplit(
-        message as unknown as Record<string, unknown>,
-      );
-      const hasSplit = Object.entries(chars).some(
-        ([key, value]) => key !== "system" && value > 0,
-      );
-      if (!hasSplit) {
-        const entry = ensure("system");
-        entry.count++;
-        entry.tokens += tokens;
-        continue;
-      }
-      // Distribute pi's estimate between the extracted sections and the rest.
-      const split = splitByShare(tokens, chars);
-      for (const [kind, value] of Object.entries(split)) {
-        if (value === 0) continue;
-        const entry = ensure(kind);
-        entry.count++;
-        entry.tokens += value;
-      }
-      continue;
-    }
-    if (message.role !== "assistant") {
-      const entry = ensure(message.role);
-      entry.count++;
-      entry.tokens += tokens;
-      continue;
-    }
-    // Distribute pi's per-message estimate across block kinds by char share,
-    // so the three rows sum exactly to pi's own assistant total.
-    const chars = assistantBlockChars(
-      (message as unknown as { content: unknown[] }).content,
+  const add = (key: string, tokens: number): void => {
+    const entry = ensure(key);
+    entry.count++;
+    entry.tokens += tokens;
+  };
+  const addSystem = (system: Record<string, unknown>): void => {
+    const tokens = estimateTokens(system as never);
+    const chars = systemCharSplit(system);
+    const hasSplit = Object.entries(chars).some(
+      ([key, value]) => key !== "system" && value > 0,
     );
-    const sum = chars.text + chars.thinking + chars.toolCalls;
-    if (sum === 0) continue;
+    if (!hasSplit) {
+      add("system", tokens);
+      return;
+    }
+    // Distribute pi's estimate between the extracted sections and the rest.
     const split = splitByShare(tokens, chars);
     for (const [kind, value] of Object.entries(split)) {
       if (value === 0) continue;
-      const entry = ensure(`assistant/${kind}`);
-      entry.count++;
-      entry.tokens += value;
+      add(kind, value);
     }
+  };
+
+  // The transcript stores the prompt as a base system message plus section and
+  // tool deltas; replay them so the estimate is the prompt in effect, not the
+  // sum of every delta (which double-counts changed sections and tools).
+  const system = getCurrentSystemMessage(messages);
+  if (system !== undefined) {
+    addSystem(system as unknown as Record<string, unknown>);
   }
+
+  // Pending tool calls of the last kept assistant message, mirroring pi-ai's
+  // transformMessages: unanswered calls get a synthetic "No result provided"
+  // toolResult, closed at the next assistant, user message, or the end.
+  let pending: string[] = [];
+  let answered = new Set<string>();
+  const closePending = (): void => {
+    for (const id of pending) {
+      if (!answered.has(id)) add("toolResult", SYNTHETIC_TOOL_RESULT_TOKENS);
+    }
+    pending = [];
+    answered = new Set();
+  };
+
+  for (const message of messages) {
+    if (message.role === "system") continue;
+    if (message.role === "assistant") {
+      closePending();
+      const assistant = message as {
+        stopReason?: unknown;
+        content?: unknown;
+      };
+      if (
+        typeof assistant.stopReason === "string" &&
+        EXCLUDED_STOP_REASONS.has(assistant.stopReason)
+      ) {
+        continue;
+      }
+      const tokens = estimateTokens(message as never);
+      // Distribute pi's per-message estimate across block kinds by char share,
+      // so the three rows sum exactly to pi's own assistant total.
+      const chars = assistantBlockChars(assistant.content);
+      const sum = chars.text + chars.thinking + chars.toolCalls;
+      if (sum > 0) {
+        const split = splitByShare(tokens, chars);
+        for (const [kind, value] of Object.entries(split)) {
+          if (value === 0) continue;
+          add(`assistant/${kind}`, value);
+        }
+      }
+      const callIds = toolCallIds(assistant.content);
+      if (callIds.length > 0) {
+        pending = callIds;
+        answered = new Set();
+      }
+      continue;
+    }
+    if (message.role === "toolResult") {
+      const result = message as { toolCallId?: unknown };
+      if (typeof result.toolCallId === "string") {
+        answered.add(result.toolCallId);
+      }
+    } else if (USER_BOUNDARY_ROLES.has(message.role)) {
+      closePending();
+    }
+    add(message.role, estimateTokens(message as never));
+  }
+  closePending();
   return [...byKey.values()].sort(
     (a, b) => b.tokens - a.tokens || a.key.localeCompare(b.key),
   );
