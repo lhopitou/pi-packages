@@ -10,7 +10,7 @@
  * - **Broadcasting** — the `mux_send` broadcast action and the
  *   human-typed `/broadcast` slash command fan one message out to every
  *   live peer; the action excludes the sender's own pane, the command
- *   includes it. Agent broadcasts carry a `[mux] from pane …` prefix;
+ *   includes it. Agent broadcasts start with a `<sender …/>` block;
  *   human broadcasts arrive verbatim, like a regular user message.
  * - **Inspection** — `mux_pane` (action read) returns a peer's live state (exact,
  *   mid-stream, from the events this extension already receives) or its
@@ -34,12 +34,14 @@
  * listens: zero declaration cost, no listener to leak.
  */
 
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { detectMultiplexer } from "./multiplexer.ts";
 import { claimName } from "./name.ts";
+import { SENDERS_TEXT, senderText } from "./sender.ts";
 import * as mux from "./socket.ts";
 import { registerMux, type MuxToolDeps } from "./tool.ts";
 
@@ -84,6 +86,28 @@ function messageText(content: unknown): string | null {
 }
 
 /**
+ * Rewrite a session file's header line to point `parentSession` at the real
+ * spawner. Used only for a forked child: `pi --fork <temp fork source>`
+ * creates the file with that temp path as parent before this extension runs.
+ */
+function rewriteHeaderParent(sessionFile: string, parentFile: string): void {
+  try {
+    const content = readFileSync(sessionFile, "utf8");
+    const nl = content.indexOf("\n");
+    if (nl < 0) return;
+    const header = JSON.parse(content.slice(0, nl)) as Record<string, unknown>;
+    if (header.type !== "session") return;
+    header.parentSession = parentFile;
+    writeFileSync(
+      sessionFile,
+      `${JSON.stringify(header)}\n${content.slice(nl + 1)}`,
+    );
+  } catch {
+    // Best effort: the in-memory header is already corrected.
+  }
+}
+
+/**
  * Load-time snapshot of the environment to forward to spawned agents.
  *
  * Panes spawn with the zellij *server's* environment: the interactive
@@ -123,6 +147,13 @@ export default function muxExtension(pi: ExtensionAPI): void {
   let currentCtx: ExtensionContext | null = null;
   /** This agent's claimed name; empty until session_start registers it. */
   let ownName = "";
+  /**
+   * Leaf id from just before the current run started (before_agent_start), so
+   * mux_spawn context=fork can copy the conversation as it was before this
+   * turn — never the run's own prompt, tool calls, or results. Null when the
+   * run has no history yet (first turn).
+   */
+  let runBaseLeafId: string | null = null;
 
   // Blocking `mux_pane read` waits in flight in this pane. A delivered
   // message fires them all: steering enters after the in-flight tool call
@@ -197,13 +228,23 @@ export default function muxExtension(pi: ExtensionAPI): void {
       sessionId: currentCtx?.sessionManager.getSessionId() ?? "",
       name: ownName,
       state,
-      onMessage: (text, from) => {
+      onMessage: ({ sender, text, from }) => {
         // Idle → triggers a turn; busy → steer the current run (the message
         // enters after the current assistant turn). The delivery mode rides
         // back on the ok reply for the sender's receipt.
+        //
+        // An agent message carries its `<sender …/>` block as a separate first
+        // content part: position, not text parsing, decides who sent it. A
+        // human message stays verbatim, as if typed.
+        const content = sender
+          ? [
+              { type: "text" as const, text: senderText(sender) },
+              { type: "text" as const, text },
+            ]
+          : text;
         const idle = currentCtx?.isIdle() ?? true;
-        if (idle) pi.sendUserMessage(text);
-        else pi.sendUserMessage(text, { deliverAs: "steer" });
+        if (idle) pi.sendUserMessage(content);
+        else pi.sendUserMessage(content, { deliverAs: "steer" });
         // Release any blocking read so a busy agent reads this now rather
         // than after the wait. Injected first: `woken` promises delivery.
         const woken = waitInterrupts.size > 0;
@@ -224,6 +265,7 @@ export default function muxExtension(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx) => {
     currentCtx = ctx;
+    runBaseLeafId = null;
     state.sessionFile = ctx.sessionManager.getSessionFile() ?? null;
     state.onAgentSettled(); // Reset transient state for the new runtime.
     ownName = claimOwnName(ctx);
@@ -254,14 +296,15 @@ export default function muxExtension(pi: ExtensionAPI): void {
    * nests spawned sessions under their spawner instead of listing every
    * one at the root.
    *
-   * Only on a fresh startup, and only while the header carries no parent:
-   * a session file is created (header first) only once the first user or
-   * assistant message is persisted, so mutating the in-memory header before
-   * that flush persists the link — no file rewrite needed. Every other
-   * reason is too late or wrong: reload/resume of an already-flushed session
-   * cannot be rewritten from here, and /new or /fork in a spawned pane is a
-   * new conversation with its own lineage. The guard also keeps /reload
-   * from re-adopting on every restart of the same runtime.
+   * Only on a fresh startup. A fresh child has no session file yet (one is
+   * created only once the first user or assistant message is persisted), so
+   * mutating the in-memory header persists with the first flush. A fork child
+   * starts from `pi --fork <temp fork source>`, which wrote its header to disk
+   * already with that temp path as parent — rewrite that header line to the
+   * real spawner. Every other reason is too late or wrong: reload/resume of an
+   * already-flushed session cannot be rewritten from here, and /new or /fork
+   * in a spawned pane is a new conversation with its own lineage. The guard
+   * also keeps /reload from re-adopting on every restart of the same runtime.
    */
   function adoptParentSession(
     event: { reason: "startup" | "reload" | "new" | "resume" | "fork" },
@@ -270,7 +313,13 @@ export default function muxExtension(pi: ExtensionAPI): void {
     const parentFile = process.env.PI_MUX_PARENT_SESSION_FILE;
     if (!parentFile || event.reason !== "startup") return;
     const header = ctx.sessionManager.getHeader();
-    if (header && !header.parentSession) header.parentSession = parentFile;
+    if (!header || header.parentSession === parentFile) return;
+    const hadParent = Boolean(header.parentSession);
+    header.parentSession = parentFile;
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    if (hadParent && sessionFile && existsSync(sessionFile)) {
+      rewriteHeaderParent(sessionFile, parentFile);
+    }
   }
 
   // ── peer state wiring ────────────────────────────────────────────────
@@ -353,6 +402,18 @@ export default function muxExtension(pi: ExtensionAPI): void {
     };
   });
 
+  // ── system prompt: the senders section ──────────────────────────────
+  // Fixed text, added only inside a multiplexer: tells the model how to read
+  // the <sender> block peer messages start with. Editing the structured
+  // section (not returning a whole systemPrompt) keeps the prompt cacheable:
+  // Pi diffs sections and patches only when the text changes.
+
+  pi.on("before_agent_start", (event, ctx) => {
+    if (!MULTIPLEXER) return;
+    runBaseLeafId = ctx.sessionManager.getLeafId() ?? null;
+    event.systemPromptOptions.sections.senders = SENDERS_TEXT;
+  });
+
   // ── the tool ─────────────────────────────────────────────────────────
 
   const deps: MuxToolDeps = {
@@ -360,6 +421,8 @@ export default function muxExtension(pi: ExtensionAPI): void {
     envForward,
     armWaitInterrupt,
     selfName: () => ownName,
+    selfSessionId: () => currentCtx?.sessionManager.getSessionId() ?? "",
+    runBaseLeafId: () => runBaseLeafId,
   };
   registerMux(pi, deps);
 }

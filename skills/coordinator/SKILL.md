@@ -50,8 +50,9 @@ Two ways to learn what a subagent did. Choose by situation:
 
 **Push — the agent reports in.** Embed in the task prompt: "When finished,
 `mux_send` pane <N> a brief report, ending the last line with
-`DONE <handle>`." The report arrives as a user message (`[mux] from pane N`)
-that wakes you, so you act on completion the moment it happens — update your
+`DONE <handle>`." The report arrives as a user message starting with a
+`<sender …/>` block naming the reporting agent, and it wakes you, so you act
+on completion the moment it happens — update your
 records, stop the pane, spawn the next queued task. Reach for push when:
 - agents are many — watching panes does not scale
 - runs are long — you are free to do other work; the report wakes you

@@ -12,7 +12,7 @@
  *    name, startedAt }`.
  * 3. Serves two request types (connect–send–close, one NDJSON line per
  *    request, one reply line): `message` (inject as user message —
- *    agent-to-agent with a `[mux] from <name>` provenance prefix,
+ *    agent-to-agent with a `<sender …/>` block as its first part,
  *    `human` messages verbatim, as if typed) and `state` (live
  *    activity snapshot).
  *
@@ -43,6 +43,7 @@ import { createServer, connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import type { MuxSender } from "./sender.ts";
 
 // ── Paths ──────────────────────────────────────────────────────────────
 
@@ -199,12 +200,17 @@ export interface MessageRequest {
   fromPane: string;
   /** Origin agent name, as reported to the recipient. */
   fromName?: string;
+  /**
+   * Origin pi session id — the stable `session` attribute in the sender
+   * block. Absent from a peer that predates the field (empty attribute).
+   */
+  fromSessionId?: string;
   fromSessionName: string;
   text: string;
   /**
    * Human-typed message (the `/broadcast` slash command): injected
-   * verbatim, as a regular user message — no `[mux] from pane …`
-   * prefix. Absent → agent-to-agent → prefixed with the origin pane.
+   * verbatim, as a regular user message — no `<sender>` block. Absent →
+   * agent-to-agent → starts with a `<sender>` block naming the origin.
    */
   human?: boolean;
 }
@@ -360,22 +366,27 @@ export interface MuxServerOptions {
   name: string;
   state: PeerState;
   /**
-   * Inject a delivered message into the agent loop. Receives the already
-   * formatted text and the origin pane; returns how it was delivered ("turn"
-   * when idle, "steer" when busy) for the delivery receipt, and whether it
-   * released a blocking `mux_pane read` wait (`woken`).
+   * Inject a delivered message into the agent loop. Receives the message as
+   * the recipient should see it — a structured sender for an agent message
+   * (or none for a human one), the body, and the origin label (`<name>`, or
+   * `pane <id>` from a peer that predates names); returns how it was delivered
+   * ("turn" when idle, "steer" when busy) for the delivery receipt, and
+   * whether it released a blocking `mux_pane read` wait (`woken`).
    */
-  /**
-   * Inject a delivered message into the agent loop. Receives the already
-   * formatted text and the origin as the recipient should see it (the sender's
-   * name, or `pane <id>` from a peer that predates names); returns how it was
-   * delivered ("turn" when idle, "steer" when busy) for the delivery receipt,
-   * and whether it released a blocking `mux_pane read` wait (`woken`).
-   */
-  onMessage: (
-    text: string,
-    from: string,
-  ) => { delivery: "turn" | "steer"; woken?: boolean };
+  onMessage: (message: DeliveredMessage) => {
+    delivery: "turn" | "steer";
+    woken?: boolean;
+  };
+}
+
+/** A message as delivered to the recipient's agent loop. */
+export interface DeliveredMessage {
+  /** Structured provenance for an agent message; absent for a human message. */
+  sender?: MuxSender;
+  /** The message body, exactly as the sender wrote it. */
+  text: string;
+  /** Origin as displayed to the recipient: the sender's name, or `pane <id>`. */
+  from: string;
 }
 
 /**
@@ -525,15 +536,24 @@ export class MuxServer {
       return this.opts.state.snapshot();
     }
     // Human messages (the /broadcast command) arrive verbatim, like a
-    // regular user message; agent-to-agent messages carry provenance. The
-    // origin is the sender's name when it has one — a peer running an older
-    // version of this extension sends none, and falls back to the pane id.
+    // regular user message; agent-to-agent messages carry provenance as a
+    // structured sender block. The origin is the sender's name when it has
+    // one — a peer running an older version of this extension sends none,
+    // and falls back to the pane id.
     const from = request.fromName?.trim() || `pane ${request.fromPane}`;
-    const text = request.human
-      ? request.text
-      : `[mux] from ${from} (${request.fromSessionName}): ${request.text}`;
+    const message: DeliveredMessage = request.human
+      ? { text: request.text, from }
+      : {
+          sender: {
+            kind: "agent",
+            session: request.fromSessionId?.trim() ?? "",
+            name: from,
+          },
+          text: request.text,
+          from,
+        };
     try {
-      const delivered = this.opts.onMessage(text, from);
+      const delivered = this.opts.onMessage(message);
       return delivered.woken
         ? { type: "ok", delivery: delivered.delivery, woken: true }
         : { type: "ok", delivery: delivered.delivery };

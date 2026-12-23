@@ -36,13 +36,15 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   truncateTail,
   type AgentToolResult,
   type ExtensionAPI,
+  type SessionEntry,
+  type SessionHeader,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -54,6 +56,7 @@ import {
   type MultiplexerSession,
 } from "./multiplexer.ts";
 import { claimName, mintName, releaseName, slugify } from "./name.ts";
+import { senderText } from "./sender.ts";
 import * as mux from "./socket.ts";
 
 /**
@@ -106,6 +109,14 @@ export interface MuxToolDeps {
   armWaitInterrupt: (fn: (from: string) => void) => () => void;
   /** This agent's own name, for provenance forwarded to spawned children. */
   selfName: () => string;
+  /** This agent's pi session id: the stable `session` in its sender block. */
+  selfSessionId: () => string;
+  /**
+   * This agent's leaf id from just before its current run started (tracked
+   * at before_agent_start), so context=fork copies the conversation as it was
+   * before this turn; null when the run has no prior history.
+   */
+  runBaseLeafId: () => string | null;
 }
 
 /** One loose details shape across every result of the tool. */
@@ -123,6 +134,8 @@ export interface MuxDetails {
   failed?: string[];
   handle?: string;
   sessionId?: string;
+  /** spawn: the child's context (fork falls back to fresh without history). */
+  context?: "fresh" | "fork";
   /** Spawned pane id (bare number), when a pane was created. */
   paneId?: string;
   matched?: boolean;
@@ -218,6 +231,7 @@ interface SpawnParams {
   task_file?: string;
   cwd?: string;
   model?: string;
+  context?: "fresh" | "fork";
   placement?: "right" | "down" | "tab";
   focus?: boolean;
   profile?: string;
@@ -256,6 +270,12 @@ const spawnParameters = Type.Unsafe<SpawnParams>({
           'Model for the new agent, "provider/modelId". Default: the child\'s own settings.',
       }),
     ),
+    context: Type.Optional(
+      StringEnum(["fresh", "fork"] as const, {
+        description:
+          'Context for the child. "fresh" (default) starts with the task alone; "fork" starts from your conversation as it was before this turn (it knows what you discussed). Fork falls back to fresh when there is no prior history or the parent session is sessionless.',
+      }),
+    ),
     placement: Type.Optional(
       StringEnum(["right", "down", "tab"] as const, {
         description:
@@ -288,6 +308,41 @@ function result(text: string, details: MuxDetails, isError = false): MuxResult {
 function truncate(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? flat.slice(0, max - 1) + "…" : flat;
+}
+
+/** Session manager surface mux_spawn needs to snapshot history for a fork. */
+interface ForkSourceManager {
+  getHeader(): SessionHeader | null;
+  getBranch(fromId?: string): SessionEntry[];
+}
+
+/**
+ * Write the parent's conversation before the current run to a temp session
+ * file for `pi --fork`, or null when there is nothing to copy. The file holds
+ * the parent header plus the active branch up to `baseLeafId`; `--fork` gives
+ * the child its own id and header, so the temp source is never needed again.
+ * Mode 0600: the conversation is as private as the session file it came from.
+ */
+function writeForkSource(
+  handle: string,
+  sessionManager: ForkSourceManager,
+  baseLeafId: string | null,
+): string | null {
+  if (!baseLeafId) return null;
+  const header = sessionManager.getHeader();
+  if (!header) return null;
+  const branch = sessionManager.getBranch(baseLeafId);
+  if (branch.length === 0) return null;
+  const path = join(
+    tmpdir(),
+    `pi-mux-fork-${handle}-${randomBytes(4).toString("hex")}.jsonl`,
+  );
+  const lines = [
+    JSON.stringify(header),
+    ...branch.map((entry) => JSON.stringify(entry)),
+  ];
+  writeFileSync(path, `${lines.join("\n")}\n`, { mode: 0o600 });
+  return path;
 }
 
 /** First text part of a result's content; "" when none (reach errors are
@@ -548,7 +603,8 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
    *  `retry` marks retry-window failures (connect refused / token
    *  mismatch with a live pid) for the fuller retryWindow text.
    *  `human` messages (the /broadcast command) arrive verbatim, like
-   *  a regular user message — see MessageRequest. */
+   *  a regular user message; agent messages arrive with a sender block —
+   *  see MessageRequest. */
   async function deliverMessage(
     target: { name: string; paneId: string },
     descriptor: mux.MuxDescriptor,
@@ -567,6 +623,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
         token: descriptor.token,
         fromPane: session.paneId,
         fromName: deps.selfName(),
+        fromSessionId: deps.selfSessionId(),
         fromSessionName: session.sessionName,
         text,
         human: opts?.human,
@@ -638,7 +695,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
    *  excluded — self-delivery would inject into the sender's own run) and
    *  the `/broadcast` slash command (own pane included — the human wants
    *  this pane's agent to receive it too, and verbatim — a `human`
-   *  message arrives as a regular user message, no `[mux]` prefix). The
+   *  message arrives as a regular user message, no sender block). The
    *  list action's scan and pruning, a fresh reach per target, per-pane
    *  outcomes: a peer failing mid-fan-out (reload window, death) is
    *  reported, not fatal. */
@@ -975,11 +1032,14 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
       cwd?: string;
       model?: string;
       profile?: string;
+      context?: "fresh" | "fork";
       placement?: "right" | "down" | "tab";
       focus?: boolean;
     },
     cwd: string,
     parentSessionFile: string | undefined,
+    sessionManager: ForkSourceManager,
+    baseLeafId: string | null,
   ): Promise<MuxResult> {
     const { backend, session } = active();
     const dir = mux.muxDir(backend.name, session.sessionName);
@@ -1007,13 +1067,37 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
     const sessionId = `${slugify(requested) || "agent"}-${randomBytes(4).toString("hex")}`;
     const claim = claimName(dir, requested, { sessionId });
     const handle = claim.name;
-    let taskFile: string;
-    if (givenTaskFile !== null) {
-      taskFile = givenTaskFile;
-    } else {
-      taskFile = join(tmpdir(), `pi-mux-task-${handle}.md`);
-      writeFileSync(taskFile, params.task!);
-    }
+    // The child's task is a message from the spawner, like any mux_send: the
+    // `<sender>` block comes first so the senders rule holds for the initial
+    // task too. A caller's task_file is never rewritten — the block goes in
+    // front in a temp wrapper.
+    const senderBlock = senderText({
+      kind: "agent",
+      session: deps.selfSessionId(),
+      name: deps.selfName(),
+    });
+    const taskBody =
+      givenTaskFile !== null
+        ? readFileSync(givenTaskFile, "utf8")
+        : params.task!;
+    const taskFile = join(tmpdir(), `pi-mux-task-${handle}.md`);
+    writeFileSync(taskFile, `${senderBlock}\n\n${taskBody}`);
+
+    // context=fork: copy the conversation from before this run into a temp
+    // session file and let `pi --fork` clone it under the child's new id.
+    // No prior history (first turn) or a sessionless parent → fresh.
+    const wantsFork = params.context === "fork";
+    const forkSource =
+      wantsFork && parentSessionFile
+        ? writeForkSource(handle, sessionManager, baseLeafId)
+        : null;
+    const contextUsed: "fresh" | "fork" = forkSource ? "fork" : "fresh";
+    const forkNote =
+      wantsFork && !forkSource
+        ? parentSessionFile
+          ? " (no prior history to fork)"
+          : " (parent is sessionless)"
+        : "";
 
     const childCwd = params.cwd
       ? isAbsolute(params.cwd)
@@ -1055,6 +1139,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
       "--session-id",
       sessionId,
     ];
+    if (forkSource) argv.push("--fork", forkSource);
     if (params.model) argv.push("--model", params.model);
     if (params.profile) argv.push("--profile", params.profile);
     argv.push(`@${taskFile}`);
@@ -1094,9 +1179,17 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
         `  cwd: ${childCwd}\n` +
         `  model: ${params.model ?? "(the child's own default settings)"}\n` +
         (params.profile ? `  profile: ${params.profile}\n` : "") +
+        `  context: ${contextUsed}${forkNote}\n` +
         `  task: @${taskFile}\n` +
         `Fire-and-forget — the new agent is an ordinary peer: address it with mux_send agent=${handle}, inspect it with mux_pane action=read agent=${handle}.`,
-      { action: "spawn", agent: handle, handle, paneId, sessionId },
+      {
+        action: "spawn",
+        agent: handle,
+        handle,
+        paneId,
+        sessionId,
+        context: contextUsed,
+      },
     );
   }
 
@@ -1290,13 +1383,13 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
     name: SPAWN_TOOL,
     label: "Mux spawn",
     description:
-      "Spawn a new pi agent pane/tab in this multiplexer session with env forwarding, a task delivered as an @file message, and an optional named profile. Fire-and-forget — the new agent is an ordinary peer: message it with mux_send, inspect it with mux_pane. Give exactly one of task (inline text) or task_file (an existing prompt file).",
+      "Spawn a new pi agent pane/tab in this multiplexer session with env forwarding, a task delivered as an @file message, an optional context (fresh default = the task alone; fork = starts from your conversation before this turn), and an optional named profile. Fire-and-forget — the new agent is an ordinary peer: message it with mux_send, inspect it with mux_pane. Give exactly one of task (inline text) or task_file (an existing prompt file).",
     promptSnippet:
       "spawn a pi agent into a new mux pane/tab, with env forwarding and a task",
     promptGuidelines: [
-      "Spawn subagents with mux_spawn — fire-and-forget: give a handle (its name, and how you and the human will refer to it — name it after its role, e.g. reviewer), a self-contained task (inline task text, or task_file for bulk — spawned agents see none of your conversation), and optionally cwd, model, placement (right/down = pane beside you for short-lived agents; tab = own tab for long-lived or many), profile, focus.",
+      "Spawn subagents with mux_spawn — fire-and-forget: give a handle (its name, and how you and the human will refer to it — name it after its role, e.g. reviewer), a self-contained task (inline task text, or task_file for bulk), and optionally context (fresh default = the task alone, the child sees none of your conversation; fork = starts from your conversation before this turn when it needs what you discussed), cwd, model, placement (right/down = pane beside you for short-lived agents; tab = own tab for long-lived or many), profile, focus.",
       "Address the spawned agent by the name the receipt reports (mux_send agent=…), not by pane id: the name is what survives a reload, a resume into another pane, and the human's /resume list.",
-      "For context-demanding tasks — exploring an unfamiliar codebase, reading or scanning many files, broad searches — prefer spawning a subagent (task as prompt file) and reviewing its output with mux_pane action=read, keeping your own context lean. Do not delegate small tasks (a few files, a quick lookup) or work that needs your conversation context: the spawned agent sees none of it, so give it a self-contained task with objective, constraints, and expected output.",
+      "For context-demanding tasks — exploring an unfamiliar codebase, reading or scanning many files, broad searches — prefer spawning a subagent (task as prompt file) and reviewing its output with mux_pane action=read, keeping your own context lean. Do not delegate small tasks (a few files, a quick lookup) or work that needs your conversation context: a fresh spawned agent sees none of it (pass context=fork when it needs what you discussed before this turn), so give it a self-contained task with objective, constraints, and expected output.",
       "For raw multiplexer control (layouts, floating panes, arbitrary commands), use bash plus that multiplexer's skill instead of mux.",
     ],
     parameters: spawnParameters,
@@ -1333,7 +1426,13 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
             : null;
       if (invalid) return invalidArgs("spawn", params, invalid);
       return run("spawn", () =>
-        doSpawn(params, ctx.cwd, ctx.sessionManager.getSessionFile()),
+        doSpawn(
+          params,
+          ctx.cwd,
+          ctx.sessionManager.getSessionFile(),
+          ctx.sessionManager,
+          deps.runBaseLeafId(),
+        ),
       );
     },
   });
@@ -1343,7 +1442,7 @@ export function registerMux(pi: ExtensionAPI, deps: MuxToolDeps): void {
   // core with the flags the action never sets — includeSelf, so this
   // pane's agent receives the message too, and human, so every recipient
   // (this pane included) gets it verbatim, as a regular user message — no
-  // `[mux] from pane …` agent-to-agent prefix. The report goes to the user
+  // `<sender>` block. The report goes to the user
   // as a UI notification, not into the conversation. Registered only
   // inside a multiplexer, where there is a pane to deliver from — outside it
   // the tool hides itself (prepareLoadout) and the command is simply absent.

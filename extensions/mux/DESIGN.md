@@ -114,7 +114,7 @@ flowchart LR
     D9 -.->|"claimed before it published"| C9
     A["pi, pane 5 (architect)"] -->|"mux_send agent=reviewer 'done, PR opened'"| D9
     D9 --> B["pi, pane 9 (reviewer)"]
-    B -->|"sendUserMessage('[mux] from architect: …')"| B2[agent loop]
+    B -->|"sendUserMessage('<sender …/>' + body)"| B2[agent loop]
     A -->|"mux_pane action=read agent=reviewer view=state"| D9
     B -->|"tool call, streaming tail, idle…"| A
     A -->|"mux_spawn handle=tests task='…'"| Z[zellij new-pane]
@@ -351,9 +351,10 @@ Type.Unsafe<SpawnParams>({
   properties: {
     handle: Type.Optional(Type.String()),    // the child's address; also its pane title and pi session name
     task: Type.Optional(Type.String()),      // inline task text (written to a prompt file)
-    task_file: Type.Optional(Type.String()), // existing prompt file to pass as @file
+    task_file: Type.Optional(Type.String()), // existing prompt file; its contents are wrapped in the task @file
     cwd: Type.Optional(Type.String()),       // child working directory (default: own cwd)
     model: Type.Optional(Type.String()),     // child model, "provider/modelId" (default: child's own settings)
+    context: Type.Optional(StringEnum(["fresh", "fork"])), // default "fresh"
     placement: Type.Optional(StringEnum(["right", "down", "tab"])), // default "right"
     focus: Type.Optional(Type.Boolean()),    // default false — never steal the user's focus
     profile: Type.Optional(Type.String()),   // named system-prompt profile for the child (--profile <name>)
@@ -374,10 +375,10 @@ directly, for the literal unions plus the root-level `oneOf`.
 | Tool / action | Semantics |
 |---|---|
 | `mux_list` | Live mux agents of the current session by **name**, each with its pane id (diagnostics) and pid, own line marked. Bare panes are correlated against descriptors only to drive pruning — they are not mux-addressable, so they are not listed (a hidden-count note is the only trace). Computed on demand — nothing is cached; stale descriptors are verified and pruned during the scan. |
-| `mux_send` `send` | `agent` + `text` → resolve the name to a descriptor, connect to its socket, deliver, disconnect. Recipient injects `[mux] from <sender name> (<sessionName>): <text>` as a user message (idle → turn, busy → `steer` — the message enters after the current assistant turn, not queued behind the whole run). No such agent → instructive error (wrong name, or not an agent at all — carrying the backend's `paneHint`); target dead → descriptor pruned; mid-`/reload` → retry window; see [Descriptor lifecycle and pruning](#descriptor-lifecycle-and-pruning). |
+| `mux_send` `send` | `agent` + `text` → resolve the name to a descriptor, connect to its socket, deliver, disconnect. Recipient injects a user message whose first part is `<sender kind="agent" session="<pi session id>" name="<sender name>"/>` and whose second part is `<text>` (idle → turn, busy → `steer` — the message enters after the current assistant turn, not queued behind the whole run). No such agent → instructive error (wrong name, or not an agent at all — carrying the backend's `paneHint`); target dead → descriptor pruned; mid-`/reload` → retry window; see [Descriptor lifecycle and pruning](#descriptor-lifecycle-and-pruning). |
 | `mux_send` `broadcast` | `text` → the same message to every live mux agent of the session: the `mux_list` scan's agent set (verification + pruning included), the own pane excluded — self-delivery would inject into the sender's own run. Delivery is the send wire path per pane, reached fresh per target so a mid-scan reload is picked up, not failed. Per-pane outcomes; a failing pane is reported, not fatal — partial delivery is a normal result, total failure an error. |
 | `mux_pane` `read` | Inspect an agent on demand, by name. Views below. The only blocking action (only with `wait_for`). |
-| `mux_spawn` | Create an agent pane/tab with env forwarding + task delivery + optional named profile (`profile`, details below), claim the child's name before it starts, return `{agent, paneId}`. Fire-and-forget — the new agent is an ordinary peer; whether and how it reports back is up to the prompt that tasked it. |
+| `mux_spawn` | Create an agent pane/tab with env forwarding + task delivery + optional named profile (`profile`) and context (`context`: `fresh` default, or `fork`, details below), claim the child's name before it starts, return `{agent, paneId}`. Fire-and-forget — the new agent is an ordinary peer; whether and how it reports back is up to the prompt that tasked it. |
 | `mux_pane` `stop` | Resolve the name, abort the agent (Ctrl-c if streaming) and close its pane. The name stays retired. |
 
 There is deliberately **no `wait` action and no report hook**. An agent that
@@ -394,7 +395,7 @@ with the flags the action never sets:
 
 | | Invoked by | Own pane | Message |
 |---|---|---|---|
-| `mux_send` broadcast (tool action) | the agent, steered by its prompt | excluded — self-delivery would inject into the sender's own run | agent-to-agent: `[mux] from <name> (<session>): …` — provenance a peer needs |
+| `mux_send` broadcast (tool action) | the agent, steered by its prompt | excluded — self-delivery would inject into the sender's own run | agent-to-agent: a `<sender …/>` block naming the sender, then the text — provenance a peer needs |
 | `/broadcast <message>` (slash command) | the human, typing it | included — the user wants every agent to get it, this pane's too | `human: true` on the wire request → injected verbatim: a regular user message, indistinguishable from typing, in this pane too |
 
 Self-delivery rides the same socket path as any peer (idle → turn, busy →
@@ -492,14 +493,15 @@ At `session_start`, the `context` event injects a short block:
   reply):
 
 ```jsonc
-// sender → recipient (agent-to-agent: provenance-prefixed on injection)
+// sender → recipient (agent-to-agent: sender block on injection)
 {"type": "message", "token": "…", "fromPane": "5",
- "fromName": "architect", "fromSessionName": "pi-packages",
- "text": "done, PR opened"}
+ "fromName": "architect", "fromSessionId": "01a2…",
+ "fromSessionName": "pi-packages", "text": "done, PR opened"}
 
 // sender → recipient (the /broadcast command: human, injected verbatim)
 {"type": "message", "token": "…", "fromPane": "5",
- "fromName": "architect", "fromSessionName": "pi-packages",
+ "fromName": "architect", "fromSessionId": "01a2…",
+ "fromSessionName": "pi-packages",
  "human": true, "text": "standup time"}
 
 // sender → recipient (read view:state; replyTo correlates)
@@ -512,15 +514,29 @@ At `session_start`, the `context` event injects a short block:
  "sessionFile": "…", "sessionName": "api-refactor"}
 ```
 
-- **Injection:** the recipient calls `pi.sendUserMessage()`. Agent-to-agent
-  messages are injected as `[mux] from <name> (<session>): …` — the name is
-  what the recipient's address book needs, and `fromPane` rides along as
-  diagnostics (`fromName` absent from an older peer's request falls back to
-  `from pane <id>`); `human` messages (the `/broadcast` command) verbatim,
-  indistinguishable from a regular user message. Idle → triggers a turn; busy
-  → `deliverAs: "steer"` — the message steers the current run (enters after
-  the current assistant turn), it does not queue behind the whole run.
-  Messages integrate with the recipient's agent loop natively.
+- **Sender blocks:** the `<sender …/>` pattern is borrowed from pi-roam's
+  harness (`plugins/harness/own.ts` and `senders.ts`). An agent-to-agent
+  message is a user message whose **first content part** is its sender block
+  and whose next part is the body; `human` messages (the `/broadcast` command)
+  stay verbatim, with no block, so they remain indistinguishable from typing.
+  - Fixed attributes per kind — `kind`, then `session`, then `name` — so the
+    same sender is the same text and provider prompt caches hold; every value
+    is escaped (`&`, `"`, `<`, `>`). `session` is the sender's pi session id
+    (stable across `/reload` and resume), `name` its mux address.
+  - Position, not text parsing, says who sent a message: a `<sender>` written
+    inside the message's text does not count, matching pi-roam's rule. An
+    older peer's request has no `fromSessionId` and no `fromName`; those fall
+    back to an empty `session` and `pane <id>`.
+  - A `senders` system-prompt section (`sender.ts`, `SENDERS_TEXT`) tells the
+    model how to read the block, that an input with no block is local (typed
+    at the terminal, a human `/broadcast`, or mux's ambient context), and that
+    an agent's `name` is its `mux_send` address. Installed from
+    `before_agent_start` into `systemPromptOptions.sections` (right for prompt
+    caching: fixed text, Pi diffs sections and patches only when it changes).
+- **Injection:** the recipient calls `pi.sendUserMessage()`. Idle → triggers
+  a turn; busy → `deliverAs: "steer"` — the message steers the current run
+  (enters after the current assistant turn), it does not queue behind the
+  whole run. Messages integrate with the recipient's agent loop natively.
 - **Auth:** every request carries the target's token from its descriptor.
   The honest threat model is the OS user account (descriptor and socket are
   `0600`); the token is defense-in-depth against same-user processes that
@@ -555,7 +571,7 @@ At `session_start`, the `context` event injects a short block:
   the pane exists; if it vanished, the result is an instructive error
   ("no attached client — attach once or use a pane instead").
 - **Child argv:**
-  `pi -a -n <handle> --session-id <handle>-<rand> [--model <model>] [--profile <name>] "@<taskfile>"`.
+  `pi -a -n <handle> --session-id <handle>-<rand> [--fork <fork-source>] [--model <model>] [--profile <name>] "@<taskfile>"`.
   `-a` avoids the interactive trust prompt blocking a headless child;
   `--model` selects the child's model in `"provider/modelId"` form — omitted,
   the child falls back to its own `defaultProvider`/`defaultModel` settings
@@ -574,8 +590,23 @@ At `session_start`, the `context` event injects a short block:
   with the child starting idle, no task, no error. A constrained parameter
   cannot dangle; the child just notifies and starts unprofiled on an unknown
   name.
-- **Task delivery:** inline `task` text is written to
-  `$TMPDIR/pi-mux-task-<handle>.md`; `task_file` passes an existing file.
+- **Context (`context`):** borrowed from pi-roam's subagents. `fresh` (the
+  default) starts the child with the task alone. `fork` starts it from the
+  spawner's conversation **before the current run**: `before_agent_start`
+  records the leaf id it saw (before the run's own prompt, tool calls and
+  results), and `mux_spawn` writes that branch plus the parent header to a
+  mode-0600 temp session file passed as `pi --fork <source>`. The child gets
+  its own id (via `--session-id`) and a new session file under `--fork`,
+  inheriting the conversation but never the `mux_spawn` call itself. Fork
+  falls back to fresh when there is no prior history (first turn) or the
+  parent is sessionless. `--fork` sets the child header's `parentSession` to
+  the temp source; the child rewrites that header line at startup to
+  `PI_MUX_PARENT_SESSION_FILE` so session-picker nesting points at the real
+  spawner.
+- **Task delivery:** the spawner's `<sender …/>` block comes first, then a
+  blank line, then the task. Inline `task` text is written to
+  `$TMPDIR/pi-mux-task-<handle>.md`; a `task_file` is read into the same
+  temp wrapper, leaving the caller's file untouched.
 - **Env forwarding:** panes are spawned with the mux server's environment
   (zellij panes inherit the zellij server's), which lacks the interactive
   shell's vars. The extension snapshots `PI_CODING_AGENT_DIR`, `PATH`, and all
@@ -600,10 +631,11 @@ feeds the child's ambient context, with the parent's pane id as fallback.
 `PI_MUX_PARENT_SESSION_FILE` is the spawner's own session file (empty when
 it runs sessionless): at `session_start` the child writes it into its
 session header's `parentSession`, so the session picker nests spawned
-sessions under their spawner instead of listing each at the root. The
-header is only flushed once the first user or assistant message is
+sessions under their spawner instead of listing each at the root. A fresh
+child's header is only flushed once the first user or assistant message is
 persisted, so an in-memory mutation at startup persists the link without
-rewriting any file.
+rewriting any file; a forked child's header is already on disk (from
+`--fork`) and has that temp source rewritten in place to the real spawner.
 
 ## Zellij behaviors relied on (verified on 0.46.0)
 
@@ -690,12 +722,16 @@ Not in v1. When mux is proven:
 1. `pi -e ~/pi-packages/extensions/mux/index.ts` in two panes of a scratch
    zellij session; verify both listeners and descriptors appear.
 2. `send` both directions with agents idle and busy (verify turn vs queue);
-   verify the `[mux] from …` formatting.
+   verify the `<sender …/>` block formatting and the `senders` prompt section.
 3. `read` both views against a working and an idle peer.
 4. `spawn` end-to-end: pane created, env forwarded (child boots with models),
    creator context injected, task from `@file` starts work (once with an
    explicit `--model` override, once without), child reports
-   back via `send` when the task prompt says to.
+   back via `send` when the task prompt says to. Repeat with `context: "fork"`
+   → the child starts from the conversation before the spawning run (not the
+   `mux_spawn` call), and its session header's `parentSession` is the real
+   spawner; a first-turn/sessionless spawn with `context: "fork"` reports
+   fresh.
 5. Tab spawn + headless guard (instructive error with no attached client).
 6. `/reload` a peer → listener returns at the same path; `send` fails briefly
    then succeeds; descriptor token rotates correctly; a concurrent sender's
@@ -706,9 +742,9 @@ Not in v1. When mux is proven:
 8. Outside zellij → the mux tools absent from the model's tool list, and `/broadcast`
    absent from the command list.
 9. `broadcast` end-to-end: the tool action excludes the own pane and
-   delivers `[mux]`-prefixed messages; `/reload`, then `/broadcast <text>`
+   delivers `<sender …/>`-prefixed messages; `/reload`, then `/broadcast <text>`
    (human-typed) includes it — every recipient gets the message verbatim,
-   no `[mux]` prefix, and the current session starts a turn on it; a pane
+   no `<sender>` block, and the current session starts a turn on it; a pane
    dying mid-scan shows as NOT delivered, not fatal.
 10. Then wire `-extensions/mux/index.ts` into the `pi-packages` entry in
    `settings.json` and validate with `/reload`.
@@ -717,7 +753,7 @@ Not in v1. When mux is proven:
 
 11. `mux_spawn` two agents with handles → receipts name them; `mux_list`
    lists `name (pane id)`; `mux_send agent=<name>` delivers and the peer sees
-   `[mux] from <sender name>`; `mux_pane read agent=<name>` (state, `wait_for`)
+   `<sender kind="agent" … name="<sender name>"/>`; `mux_pane read agent=<name>` (state, `wait_for`)
    and `view=screen` work; `mux_pane stop agent=<name>` closes the pane.
 12. Unknown name → instructive error carrying the backend's `paneHint`; a raw
    pane id still resolves (tolerated alias).
